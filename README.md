@@ -4,11 +4,11 @@
 
 A free, one-click Windows network diagnostic tool designed to identify potential network issues, narrow down their underlying cause and help users troubleshoot them.
 
-It analyses network performance, adapter health, drivers, Windows event logs and network configuration, generating a comprehensive report without modifying any system settings.
+It analyses network performance, adapter health, drivers, Windows event logs and network configuration, generating a comprehensive report without modifying system settings.
 
 ## Why I Created This Project
 
-I started developing this tool after experiencing random Ethernet disconnections while gaming. My Ethernet adapter would suddenly stop working entirely, and the connection would not recover until I restarted the adapter or my PC, only for the problem to eventually happen again.
+I started developing this tool after experiencing random Ethernet disconnections while gaming. My Ethernet adapter would suddenly stop working entirely, and the connection would not recover until I restarted my PC, only for the problem to eventually happen again.
 
 I tried reinstalling and completely removing drivers, replacing Ethernet cables and using different network ports. Even after moving back home from university and connecting to an entirely different network, the problem followed me.
 
@@ -26,14 +26,16 @@ And, of course, in memory of the countless competitive games and ranked points I
 
 ## How to Use
 
-1. Download `Windows_Network_Diagnostic.cmd` from this repository.
+1. Download `Windows_Network_Diagnostic.cmd` from the latest release.
 2. Double-click the downloaded file.
 3. Accept the administrator prompt.
 4. Wait for the diagnostic to complete.
-5. Open the generated TXT report on your Desktop.
-6. Upload the report to an AI assistant such as ChatGPT, Gemini or Claude, if desired. The troubleshooting prompt is already included.
+5. Open and review the generated TXT report on your Desktop.
+6. Optionally, upload the TXT report to an AI assistant for analysis. The troubleshooting prompt is already included at the end of the generated report on your Desktop, so there is no need to write your own.
 
-No installation or manual PowerShell commands are required.
+I personally recommend ChatGPT for its ability to present diagnostic results through clear graphs, charts, tables and visual summaries, alongside detailed explanations and troubleshooting recommendations.
+
+No installation, manual PowerShell commands or extensive technical knowledge are required.
 
 The diagnostic typically takes approximately 1–2 minutes, depending on your hardware and network conditions.
 
@@ -52,11 +54,22 @@ The diagnostic typically takes approximately 1–2 minutes, depending on your ha
 
 ## AI-Assisted Troubleshooting
 
-Every generated report includes built-in AI analysis instructions. Simply upload the TXT file to your preferred AI assistant.
+Every generated report includes built-in AI analysis instructions. Simply upload the TXT report to your preferred AI assistant.
 
-The included prompt helps the AI identify potential issues, explain their likely causes in plain English and provide step-by-step troubleshooting recommendations based on the available evidence.
+I personally recommend ChatGPT, as it can present diagnostic results through clear graphs, charts, tables and visual summaries, alongside explanations of potential issues and step-by-step troubleshooting recommendations.
 
-No detailed prompt or technical knowledge is required.
+The included instructions encourage the AI to provide:
+
+- An overall assessment of network health.
+- Latency, packet loss and historical disconnect graphs.
+- Evidence-based root cause analysis.
+- Prioritised troubleshooting recommendations.
+- Comparisons between previous diagnostic reports.
+- Technical summaries for your ISP or IT support, where appropriate.
+
+Other AI assistants, such as Gemini and Claude, can also be used, although the quality and availability of visual analysis may vary.
+
+No detailed prompt or extensive technical knowledge is required.
 
 This feature is entirely optional. The diagnostic does not connect to any AI service or automatically upload your report.
 
@@ -66,7 +79,7 @@ This feature is entirely optional. The diagnostic does not connect to any AI ser
 - Built-in Windows PowerShell.
 - Administrator access for complete diagnostic coverage.
 
-Previous versions have been successfully tested on Windows 11. Broader compatibility testing is ongoing.
+The diagnostic engine has been successfully tested on Windows 11. Broader compatibility testing is ongoing.
 
 ## Privacy and Security
 
