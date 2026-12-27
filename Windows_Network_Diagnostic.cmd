@@ -1,10 +1,10 @@
 @echo off
 setlocal DisableDelayedExpansion
-title Windows Network Diagnostic v11.2
+title Windows Network Diagnostic v11.3
 set "WND_CONTAINER=%~f0"
 set "WND_PACKAGE_ATTEMPT="
 set "WND_PACKAGE_DESKTOP="
-echo Windows Network Diagnostic v11.2
+echo Windows Network Diagnostic v11.3
 echo Starting the diagnostic. Approve the Windows administrator prompt if shown.
 "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $raw=[IO.File]::ReadAllText($env:WND_CONTAINER); $b=[regex]::Match($raw,'(?ms)^::WND_BOOTSTRAP\r?\n(.*?)^::WND_PAYLOAD\r?\n'); if(!$b.Success){throw 'Diagnostic package is incomplete.'}; & ([scriptblock]::Create($b.Groups[1].Value))"
 set "WND_RESULT=%ERRORLEVEL%"
@@ -70,7 +70,7 @@ $raw=[IO.File]::ReadAllText($packagePath)
 $hit=[regex]::Match($raw,'(?m)^::WND_PAYLOAD\r?\n')
 if (!$hit.Success) { throw 'Embedded diagnostic source missing.' }
 $payload=$raw.Substring($hit.Index+$hit.Length)
-if (!$payload.StartsWith('# Windows Network Diagnostic v11.2')) { throw 'Unexpected diagnostic source.' }
+if (!$payload.StartsWith('# Windows Network Diagnostic v11.3')) { throw 'Unexpected diagnostic source.' }
 $tempDir=Join-Path ([IO.Path]::GetTempPath()) ('WindowsNetworkDiagnostic_'+[Guid]::NewGuid().ToString('N'))
 $tempScript=Join-Path $tempDir 'Windows_Network_Diagnostic.ps1'
 $exitCode=1
@@ -78,22 +78,22 @@ try {
     [void][IO.Directory]::CreateDirectory($tempDir)
     [IO.File]::WriteAllText($tempScript,$payload,(New-Object Text.UTF8Encoding($true)))
     # The launcher already attempted elevation, so no second prompt is needed.
-    $env:GND_ELEVATION_ATTEMPT_V112='1'
-    $env:GND_ORIGINAL_DESKTOP_V112=$desktop
+    $env:GND_ELEVATION_ATTEMPT_V113='1'
+    $env:GND_ORIGINAL_DESKTOP_V113=$desktop
     & $hostPath -NoLogo -NoProfile -ExecutionPolicy Bypass -File $tempScript
     $exitCode=$LASTEXITCODE
 } catch {
     Write-Host ('Diagnostic launch failed: '+$_.Exception.Message) -ForegroundColor Red
     $exitCode=1
 } finally {
-    [Environment]::SetEnvironmentVariable('GND_ELEVATION_ATTEMPT_V112',$null,'Process')
-    [Environment]::SetEnvironmentVariable('GND_ORIGINAL_DESKTOP_V112',$null,'Process')
+    [Environment]::SetEnvironmentVariable('GND_ELEVATION_ATTEMPT_V113',$null,'Process')
+    [Environment]::SetEnvironmentVariable('GND_ORIGINAL_DESKTOP_V113',$null,'Process')
     if (Test-Path -LiteralPath $tempScript -PathType Leaf) { Remove-Item -LiteralPath $tempScript -Force -ErrorAction SilentlyContinue }
     if (Test-Path -LiteralPath $tempDir -PathType Container) { Remove-Item -LiteralPath $tempDir -Force -ErrorAction SilentlyContinue }
 }
 exit $exitCode
 ::WND_PAYLOAD
-# Windows Network Diagnostic v11.2
+# Windows Network Diagnostic v11.3
 # Windows 10/11; read-only, one run, one TXT report, no modules to install.
 # Child PowerShell processes are temporary, bounded diagnostic stages from this same file.
 # Ordinary use: Run with PowerShell. No options are required.
@@ -550,27 +550,41 @@ function Get-AdapterPropertyRows($Card,[string]$Cmdlet) {
     # Retry via interface description only when it uniquely identifies this adapter.
     $cmd=Get-Command $Cmdlet -ErrorAction Stop
     $options=@{ErrorAction='Stop'}
-    if ($cmd.Parameters.ContainsKey('IncludeHidden')) { $options.IncludeHidden=$true }
+    # Preserve the ordinary provider query for power settings. Some providers
+    # fail even on visible devices when asked to include hidden devices.
+    $powerQuery=($Cmdlet -eq 'Get-NetAdapterPowerManagement')
+    $canIncludeHidden=$cmd.Parameters.ContainsKey('IncludeHidden')
+    if (!$powerQuery -and $canIncludeHidden) { $options.IncludeHidden=$true }
     if ($Cmdlet -eq 'Get-NetAdapterAdvancedProperty' -and $cmd.Parameters.ContainsKey('AllProperties')) { $options.AllProperties=$true }
     $aliasPattern=[WildcardPattern]::Escape([string]$Card.Name)
     if ([string]::IsNullOrWhiteSpace($aliasPattern)) { throw 'Missing adapter alias.' }
-    try {
-        return @(& $cmd -Name $aliasPattern @options)
-    } catch {
-        $initial=$_
-        $desc=[string]$Card.InterfaceDescription
-        if ($desc -and $cmd.Parameters.ContainsKey('InterfaceDescription') -and @($cards | Where-Object { $_.InterfaceDescription -eq $desc }).Count -eq 1) {
+    $desc=[string]$Card.InterfaceDescription
+    $uniqueDesc=$desc -and $cmd.Parameters.ContainsKey('InterfaceDescription') -and @($cards | Where-Object { $_.InterfaceDescription -eq $desc }).Count -eq 1
+    $passes=1
+    if ($powerQuery -and $canIncludeHidden) { $passes=2 }
+    $firstFailure=$null; $emptyQuery=$null
+    for ($pass=0; $pass -lt $passes; $pass++) {
+        if ($pass -eq 1) { $options.IncludeHidden=$true }
+        try {
+            $found=@(& $cmd -Name $aliasPattern @options)
+            if ($found.Count) { return $found }
+        } catch {
+            if (!(Test-EmptyQueryError $_)) { $firstFailure=$_ } else { $emptyQuery=$_ }
+        }
+        if ($uniqueDesc) {
             try {
-                return @(& $cmd -InterfaceDescription ([WildcardPattern]::Escape($desc)) @options)
+                $found=@(& $cmd -InterfaceDescription ([WildcardPattern]::Escape($desc)) @options)
+                if ($found.Count) { return $found }
             } catch {
-                if (!(Test-EmptyQueryError $initial) -or !(Test-EmptyQueryError $_)) {
-                    $body.Add("Alias query error ($(Get-SafeErrorInfo $initial)); description query also failed.")
-                }
-                throw
+                if (!(Test-EmptyQueryError $_)) {
+                    if (!$firstFailure) { $firstFailure=$_ }
+                } else { $emptyQuery=$_ }
             }
         }
-        throw
+        if ($firstFailure) { throw $firstFailure }
     }
+    if ($emptyQuery) { throw $emptyQuery }
+    if ($powerQuery) { throw 'Power settings not exposed.' }
 }
 
 function Find-ActualPath([string]$IP) {
@@ -1919,10 +1933,12 @@ function Add-ComparisonBaseline {
                 foreach ($prop in @(Get-AdapterPropertyRows $c 'Get-NetAdapterAdvancedProperty')) {
                     if ($prop.RegistryKeyword -in @('*EEE','*SpeedDuplex') -and [string]$prop.RegistryValue -match '^\d{1,9}$') { $key=if ($prop.RegistryKeyword -eq '*EEE') {'CloudEEE'} else {'CloudSpeedDuplex'}; $body.Add("BASE $key = $($prop.RegistryValue)") }
                 }
+            } catch { Add-Alert Coverage 'Comparison baseline advanced settings incomplete.' }
+            try {
                 $p=Get-AdapterPropertyRows $c 'Get-NetAdapterPowerManagement' | Select-Object -First 1
                 if ($p.AllowComputerToTurnOffDevice -in @('Enabled','Disabled')) { $body.Add("BASE CloudPower = $($p.AllowComputerToTurnOffDevice)") }
                 if ($p.SelectiveSuspend -in @('Enabled','Disabled')) { $body.Add("BASE CloudSuspend = $($p.SelectiveSuspend)") }
-            } catch { Add-Alert Coverage 'Comparison baseline advanced/power settings incomplete.' }
+            } catch { Add-Alert Coverage 'Comparison baseline power settings incomplete.' }
             try {
                 $p=Get-NetIPInterface -InterfaceIndex $c.ifIndex -AddressFamily IPv4 -ErrorAction Stop | Select-Object -First 1
                 if ($p.Dhcp -in @('Enabled','Disabled')) { $body.Add("BASE CloudIPv4DHCP = $($p.Dhcp)") }
@@ -2021,9 +2037,9 @@ function Invoke-FaultIsolation {
 
 # No public switches. The parent passes a process-local stage marker, and the worker
 # emits only a compact JSON payload over an anonymous pipe. No intermediate files.
-$stage=[Environment]::GetEnvironmentVariable('GND_INTERNAL_STAGE_V112','Process')
+$stage=[Environment]::GetEnvironmentVariable('GND_INTERNAL_STAGE_V113','Process')
 if ($stage) {
-    [Environment]::SetEnvironmentVariable('GND_INTERNAL_STAGE_V112',$null,'Process')
+    [Environment]::SetEnvironmentVariable('GND_INTERNAL_STAGE_V113',$null,'Process')
     $clock=[Diagnostics.Stopwatch]::StartNew()
     $phase=[Diagnostics.Stopwatch]::StartNew()
     $times=New-Object 'System.Collections.Generic.List[string]'
@@ -2066,11 +2082,11 @@ function Test-DiagnosticAdmin {
 }
 $admin=Test-DiagnosticAdmin
 $launchDesktop=[Environment]::GetFolderPath('Desktop')
-$relaunchMarker=[Environment]::GetEnvironmentVariable('GND_ELEVATION_ATTEMPT_V112','Process')
-$requestedDesktop=[Environment]::GetEnvironmentVariable('GND_ORIGINAL_DESKTOP_V112','Process')
+$relaunchMarker=[Environment]::GetEnvironmentVariable('GND_ELEVATION_ATTEMPT_V113','Process')
+$requestedDesktop=[Environment]::GetEnvironmentVariable('GND_ORIGINAL_DESKTOP_V113','Process')
 # Remove parent-only launch metadata so worker processes never inherit it.
-[Environment]::SetEnvironmentVariable('GND_ELEVATION_ATTEMPT_V112',$null,'Process')
-[Environment]::SetEnvironmentVariable('GND_ORIGINAL_DESKTOP_V112',$null,'Process')
+[Environment]::SetEnvironmentVariable('GND_ELEVATION_ATTEMPT_V113',$null,'Process')
+[Environment]::SetEnvironmentVariable('GND_ORIGINAL_DESKTOP_V113',$null,'Process')
 if ($relaunchMarker -eq '1' -and $requestedDesktop) { $launchDesktop=$requestedDesktop }
 if (!$admin -and $relaunchMarker -ne '1' -and $PSCommandPath) {
     Write-Host 'Requesting administrator access. Approve the Windows UAC prompt to run the full diagnostic.'
@@ -2079,7 +2095,7 @@ if (!$admin -and $relaunchMarker -ne '1' -and $PSCommandPath) {
         # Encode quoted literals to preserve paths containing spaces, apostrophes or Unicode.
         $scriptLiteral="'"+$PSCommandPath.Replace("'","''")+"'"
         $desktopLiteral="'"+([string]$launchDesktop).Replace("'","''")+"'"
-        $bootstrap='$env:GND_ELEVATION_ATTEMPT_V112 = ''1''; $env:GND_ORIGINAL_DESKTOP_V112 = '+$desktopLiteral+'; & '+$scriptLiteral
+        $bootstrap='$env:GND_ELEVATION_ATTEMPT_V113 = ''1''; $env:GND_ORIGINAL_DESKTOP_V113 = '+$desktopLiteral+'; & '+$scriptLiteral
         $encoded=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($bootstrap))
         # Only the relaunched process uses this execution policy, never a machine/user policy.
         $null=Start-Process -FilePath (Join-Path $PSHOME $hostExe) -Verb RunAs -ArgumentList @('-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand',$encoded) -ErrorAction Stop
@@ -2099,7 +2115,7 @@ function Start-BoundedStage([string]$Name,[int]$Seconds,[string]$SourcePath=$PSC
     $proc.StartInfo.CreateNoWindow=$true
     $proc.StartInfo.RedirectStandardOutput=$true
     $proc.StartInfo.RedirectStandardError=$true
-    $proc.StartInfo.EnvironmentVariables['GND_INTERNAL_STAGE_V112']=$Name
+    $proc.StartInfo.EnvironmentVariables['GND_INTERNAL_STAGE_V113']=$Name
     $started=$false
     $timedOut=$false
     try {
@@ -2149,7 +2165,7 @@ $notes=New-Object 'System.Collections.Generic.List[string]'
 $coverage=New-Object 'System.Collections.Generic.List[string]'
 if (!$admin) { $notes.Add('[Coverage] Not running elevated. Some adapter, firewall and event checks may be unavailable. Administrator access is recommended but not required.') }
 $stages=[ordered]@{Sampling=100;Configuration=55;Connectivity=65;MTU=35;Events=55;Routes=30;DriverDiagnostics=45;ExtendedDiagnostics=75;FaultIsolation=45}
-Write-Host 'Windows Network Diagnostic v11.2. One run, one Desktop report.'
+Write-Host 'Windows Network Diagnostic v11.3. One run, one Desktop report.'
 Write-Host "Administrator access: $admin"
 Write-Host 'Most runs take a few minutes. Each stage has a time limit.'
 Write-Host "Report destination: $file" 
@@ -2270,7 +2286,7 @@ try {
         $body.Add('Configuration comparisons require matching reported adapter models where applicable; missing fields are not treated as changes. Counter deltas and DNS timing are workload/cache dependent. Do not subtract overlapping historical event counts; use actual dated records and retention limits.')
     }
 } catch { $body.Add('Previous report comparison unavailable.') }
-$header=@('WINDOWS NETWORK DIAGNOSTIC REPORT (v11.2)',"Started $($now.ToString('s'))","PowerShell $($PSVersionTable.PSVersion); elevated $admin",'Redacted: True','Private address values, user/adapter aliases, wireless network names and raw event messages omitted. Hardware model/subsystem codes, selected physical adapter and platform model descriptions, driver package metadata and public test targets retained. No raw driver installation log lines or device instance IDs printed. Advanced driver values restricted to short numeric settings and standard enumerations; review before sharing.','', 'FINDINGS')
+$header=@('WINDOWS NETWORK DIAGNOSTIC REPORT (v11.3)',"Started $($now.ToString('s'))","PowerShell $($PSVersionTable.PSVersion); elevated $admin",'Redacted: True','Private address values, user/adapter aliases, wireless network names and raw event messages omitted. Hardware model/subsystem codes, selected physical adapter and platform model descriptions, driver package metadata and public test targets retained. No raw driver installation log lines or device instance IDs printed. Advanced driver values restricted to short numeric settings and standard enumerations; review before sharing.','', 'FINDINGS')
 if (!$notes.Count) { $notes.Add('No automatic alerts triggered; inspect the coverage and measurements below.') }
 # High-priority findings first; preserve uncategorised v9.4 warnings as observations.
 $header+=@($notes | Select-Object -Unique | Sort-Object { if ($_ -like '[[]High]*') { 0 } elseif ($_ -like '[[]Warning]*') { 1 } elseif ($_ -like '[[]Coverage]*') { 3 } else { 2 } })
