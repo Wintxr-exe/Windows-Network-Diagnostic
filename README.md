@@ -100,8 +100,6 @@ Administrator privileges are requested to access protected diagnostic informatio
 
 The diagnostic provides a snapshot of network conditions alongside available historical event logs. It cannot guarantee detection of every intermittent issue, measure sustained bandwidth or automatically repair problems.
 
-Diagnostic findings and AI-generated recommendations should be treated as troubleshooting guidance rather than a guaranteed diagnosis.
-
 ## Development
 
 My aim is to keep this project free, lightweight, portable and accessible without introducing unnecessary features, dependencies or paywalls.
