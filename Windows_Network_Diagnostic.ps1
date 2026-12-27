@@ -1,4 +1,4 @@
-﻿# Windows Network Diagnostic v11.1
+﻿# Windows Network Diagnostic v11.2
 # Windows 10/11; read-only, one run, one TXT report, no modules to install.
 # Child PowerShell processes are temporary, bounded diagnostic stages from this same file.
 # Ordinary use: Run with PowerShell. No options are required.
@@ -234,7 +234,8 @@ function Parse-Whea17Event([object]$Event, [object]$NicPci, [object]$ParentPci) 
 function Parse-ComparisonLines([string[]]$Lines) {
     $data=@{PingMetrics=@{}; Fields=@{}; Rounds=0; Date='unavailable'; Version='unknown'}
     $inSummary=$false; $inBaseline=$false
-    foreach ($ln in $Lines) {
+    foreach ($ln in ($Lines -split '\r?\n')) {
+        if ($ln -match '^(PREVIOUS REPORT COMPARISON|OPTIONAL AI-ASSISTED TROUBLESHOOTING)') { break }
         if ($ln -match '^WINDOWS NETWORK DIAGNOSTIC REPORT \(v(\d{1,3}\.\d{1,3})\)$') { $data.Version=$matches[1] }
         if ($ln -match '^Started (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})$') { $data.Date=$matches[1] }
         if ($ln -eq 'COMPARISON BASELINE V1 - CURRENT RUN') { $inBaseline=$true; continue }
@@ -254,12 +255,17 @@ function Parse-ComparisonLines([string[]]$Lines) {
             }
             if ($valid) { $data.Fields[$k]=$v }
         }
-        if ($ln -match '^SIMULTANEOUS PING SUMMARY(?: \((\d+) rounds\))?') { $inSummary=$true; if ($matches[1] -match '^\d{1,5}$') { $data.Rounds=[int]$matches[1] }; continue }
+        if ($ln -match '^SIMULTANEOUS PING SUMMARY \(([1-9]\d{0,4}) rounds\)\s*$') {
+            $data.Rounds=[int]$Matches[1]
+            $inSummary=$true
+            continue
+        }
         if ($inSummary -and ($ln -match '^Round \|' -or $ln -match '^={20,}')) { $inSummary=$false }
         if ($inSummary -and $ln -match '^\s*(Router|1\.1\.1\.1|8\.8\.8\.8|IPv6)\s+\([^)]+\)\s+(\d+)\s+(\d+)\s+(\d+)\s+\((n/a|[\d.]+%)\)\s+(.*)$') {
             $name=$matches[1]; $sent=$matches[2]; $received=$matches[3]; $missing=$matches[4]; $loss=$matches[5]; $tail=$matches[6]
             if ($sent.Length -gt 5 -or $received.Length -gt 5 -or $missing.Length -gt 5) { continue }
-            if ([int]$received+[int]$missing -ne [int]$sent) { continue }
+            if ([int]$received+[int]$missing -ne [int]$sent -or [int]$sent -gt $data.Rounds) { continue }
+            $loss=if ([int]$sent) { ([math]::Round(100.0*[int]$missing/[int]$sent,1)).ToString([cultureinfo]::InvariantCulture)+'%' } else { 'n/a' }
             $metric=@{Sent=$sent;Received=$received;Missing=$missing;Loss=$loss;Avg='n/a';P95='n/a';Max='n/a';Jitter='n/a';Median='n/a'}
             if ($tail -match '^(n/a|[\d.]+\s*ms)\s+(n/a|[\d.]+\s*ms)\s+(n/a|[\d.]+\s*ms)\s+(n/a|[\d.]+\s*ms)\s+(n/a|[\d.]+\s*ms)(?:\s+(n/a|[\d.]+\s*ms))?') {
                 $metric.Avg=$matches[2];$metric.P95=$matches[3];$metric.Max=$matches[4];$metric.Jitter=$matches[5];if ($matches[6]) {$metric.Median=$matches[6]}
@@ -409,6 +415,15 @@ function Run-Check([string]$CheckTitle,[scriptblock]$CheckCode) {
     $body.Add($CheckTitle)
     try { & $CheckCode }
     catch {
+        if ($CheckTitle -match '^Interface (\d+) (advanced driver properties|power management|adapter bindings)$' -and (Test-EmptyQueryError $_)) {
+            $checkIndex=$Matches[1]
+            $inactive=@($cards | Where-Object { $_.ifIndex -eq $checkIndex -and $_.Status -in @('Disconnected','Not Present','Disabled') })
+            if ($inactive.Count -eq 1) {
+                $body.Add('No matching settings exposed for this inactive adapter. This check is unavailable.')
+                Publish-StageSnapshot
+                return
+            }
+        }
         $classification=if ($_.Exception -is [System.Management.Automation.CommandNotFoundException] -or $_.CategoryInfo.Category -eq 'NotImplemented') { 'Unsupported or absent capability' }
         elseif ($_.CategoryInfo.Category -in @('PermissionDenied','SecurityError')) { 'Access denied' }
         else { 'Unavailable' }
@@ -439,17 +454,23 @@ function Get-AdapterPropertyRows($Card,[string]$Cmdlet) {
     # Explicit unique adapter alias, independent of the enclosing check title.
     # Retry via interface description only when it uniquely identifies this adapter.
     $cmd=Get-Command $Cmdlet -ErrorAction Stop
+    $options=@{ErrorAction='Stop'}
+    if ($cmd.Parameters.ContainsKey('IncludeHidden')) { $options.IncludeHidden=$true }
+    if ($Cmdlet -eq 'Get-NetAdapterAdvancedProperty' -and $cmd.Parameters.ContainsKey('AllProperties')) { $options.AllProperties=$true }
     $aliasPattern=[WildcardPattern]::Escape([string]$Card.Name)
+    if ([string]::IsNullOrWhiteSpace($aliasPattern)) { throw 'Missing adapter alias.' }
     try {
-        return @(& $cmd -Name $aliasPattern -ErrorAction Stop)
+        return @(& $cmd -Name $aliasPattern @options)
     } catch {
         $initial=$_
         $desc=[string]$Card.InterfaceDescription
         if ($desc -and $cmd.Parameters.ContainsKey('InterfaceDescription') -and @($cards | Where-Object { $_.InterfaceDescription -eq $desc }).Count -eq 1) {
             try {
-                return @(& $cmd -InterfaceDescription ([WildcardPattern]::Escape($desc)) -ErrorAction Stop)
+                return @(& $cmd -InterfaceDescription ([WildcardPattern]::Escape($desc)) @options)
             } catch {
-                $body.Add("Alias query error ($(Get-SafeErrorInfo $initial)); description query also failed.")
+                if (!(Test-EmptyQueryError $initial) -or !(Test-EmptyQueryError $_)) {
+                    $body.Add("Alias query error ($(Get-SafeErrorInfo $initial)); description query also failed.")
+                }
                 throw
             }
         }
@@ -1273,12 +1294,15 @@ function Get-DriverSetupHistory($DeviceMap) {
             # Parse the instance after the last separator; never use model-only matching.
             $split=$section.LastIndexOf(' - ',[StringComparison]::Ordinal)
             if ($split -ge 0) {
-                $id=$section.Substring($split+3)
+                $id=$section.Substring($split+3).Trim()
                 if ($DeviceMap.ContainsKey($id)) { $label=$DeviceMap[$id] }
             }
             continue
         }
-        if ($line -match '^\s*>>>\s+(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2})(?:\.\d+)?\s*:?\s+Section start\s*$') {
+        # Windows logs can put the section label before or after the timestamp.
+        if ($line -match '^\s*>>>\s+Section\s+start\s*:?\s+(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2})(?:\.\d+)?\s*$' -or
+            $line -match '^\s*>>>\s+(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2})(?:\.\d+)?\s*:?\s+Section\s+start\s*$') {
+            $when=$null
             $stamp=[datetime]::MinValue
             if ([datetime]::TryParseExact($matches[1],'yyyy/MM/dd HH:mm:ss',[Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::None,[ref]$stamp)) {
                 if (!$oldest -or $stamp -lt $oldest) { $oldest=$stamp }
@@ -1645,19 +1669,64 @@ function Invoke-ExtendedDiagnostics {
                 $b=@(Get-AdapterPropertyRows $c 'Get-NetAdapterBinding')
                 $ids=@($b | Where-Object {$_.Enabled -and $_.ComponentID -match '^[a-zA-Z0-9_]{1,64}$'} | ForEach-Object {$_.ComponentID})
                 $body.Add("Interface $($c.ifIndex) enabled binding IDs: $($ids -join ', ')")
-            } catch { Add-Alert Coverage "Interface $($c.ifIndex) extended bindings unavailable." }
+            } catch {
+                if (!$c.HardwareInterface -and (Test-EmptyQueryError $_)) { $body.Add("Interface $($c.ifIndex) virtual adapter bindings not exposed.") }
+                else { Add-Alert Coverage "Interface $($c.ifIndex) extended bindings unavailable." }
+            }
         }
         $body.Add('Virtual interfaces and third-party bindings alone do not prove VPN, firewall or filter interference.')
     }
     foreach ($c in @($cards | Where-Object {$_.HardwareInterface -and $_.Status -eq 'Up'} | Select-Object -First 8)) {
         Run-Check "Interface $($c.ifIndex) link and offload details" {
             Add-Table ($c | Select-Object ifIndex,MediaConnectState,MediaDuplexState,ReceiveLinkSpeed,TransmitLinkSpeed)
-            foreach ($cmd in @('Get-NetAdapterRss','Get-NetAdapterRsc','Get-NetAdapterLso','Get-NetAdapterChecksumOffload')) {
+            $fields=[ordered]@{
+                GetNetAdapterRss=@('Enabled','NumberOfReceiveQueues')
+                GetNetAdapterRsc=@('IPv4Enabled','IPv6Enabled','IPv4OperationalState','IPv6OperationalState')
+                GetNetAdapterLso=@('IPv4Enabled','IPv6Enabled','V1IPv4Enabled','V2IPv4Enabled','V2IPv6Enabled')
+                GetNetAdapterChecksumOffload=@('IpIPv4Enabled','TcpIPv4Enabled','TcpIPv6Enabled','UdpIPv4Enabled','UdpIPv6Enabled')
+            }
+            $keywords=@{
+                GetNetAdapterRss=@('*RSS','*NumRssQueues')
+                GetNetAdapterRsc=@('*RscIPv4','*RscIPv6')
+                GetNetAdapterLso=@('*LsoV1IPv4','*LsoV2IPv4','*LsoV2IPv6')
+                GetNetAdapterChecksumOffload=@('*IPChecksumOffloadIPv4','*TCPChecksumOffloadIPv4','*TCPChecksumOffloadIPv6','*UDPChecksumOffloadIPv4','*UDPChecksumOffloadIPv6')
+            }
+            $advanced=$null
+            foreach ($key in $fields.Keys) {
+                $query=$key.Insert(3,'-')
+                $shown=@()
+                $reason='no readable fields'
                 try {
-                    $rows=@(Get-AdapterPropertyRows $c $cmd)
-                    $body.Add($cmd)
-                    Add-Table ($rows | Select-Object Enabled,IPv4Enabled,IPv6Enabled,IPv4,IPv6,TcpIPv4,TcpIPv6,UdpIPv4,UdpIPv6,NumberOfReceiveQueues)
-                } catch { $body.Add("$cmd unavailable ($(Get-SafeErrorInfo $_))."); Add-Alert Coverage "Interface $($c.ifIndex) $cmd unavailable." }
+                    $rows=@(Get-AdapterPropertyRows $c $query)
+                    foreach ($row in $rows) {
+                        foreach ($field in $fields[$key]) {
+                            $property=$row.PSObject.Properties[$field]
+                            if (!$property -or $null -eq $property.Value) { continue }
+                            $value=[string]$property.Value
+                            if ($value -match '^(?:\d{1,6}|Enabled|Disabled|True|False|RxEnabled|TxEnabled|RxTxEnabled|RxTxDisabled|Operational|NonOperational|Unsupported|NotSupported|Unknown)$') {
+                                $shown+="$field=$value"
+                            }
+                        }
+                    }
+                } catch { $reason=Get-SafeErrorInfo $_ }
+                if ($shown.Count) {
+                    $body.Add("$query - $($shown -join ', ')")
+                    continue
+                }
+                $body.Add("$query unavailable ($reason).")
+                if ($null -eq $advanced) {
+                    try { $advanced=@(Get-AdapterPropertyRows $c 'Get-NetAdapterAdvancedProperty') }
+                    catch { $advanced=@(); $body.Add("Driver settings fallback unavailable ($(Get-SafeErrorInfo $_)).") }
+                }
+                $configured=@(foreach ($setting in $advanced) {
+                    $keyword=[string]$setting.RegistryKeyword
+                    if ($keyword -notin $keywords[$key]) { continue }
+                    $value=Get-SafeDriverValue $setting.RegistryValue
+                    if ($value -match '^(?:\d{1,9}|0x[0-9a-f]{1,8}|Enabled|Disabled|True|False)$') { "$keyword=$value" }
+                })
+                if ($configured.Count) { $body.Add("Configured driver values only (runtime unverified): $($configured -join ', ')") }
+                else { $body.Add('No matching driver values exposed. State unknown.') }
+                Add-Alert Coverage "Interface $($c.ifIndex) $query unavailable. Runtime state unknown."
             }
         }
     }
@@ -1696,6 +1765,10 @@ function Invoke-ExtendedDiagnostics {
     }
     Run-Check 'Authentication and specialist event records (up to 60 days; 30 per log)' {
         foreach ($log in @('Microsoft-Windows-Wired-AutoConfig/Operational','Microsoft-Windows-WLAN-AutoConfig/Operational','Microsoft-Windows-EapHost/Operational','Microsoft-Windows-NCSI/Operational','Microsoft-Windows-Dhcp-Client/Admin','Microsoft-Windows-USB-USBHUB3/Operational')) {
+            if ($log -like '*USBHUB3*' -and $cards.Count -and !@($cards | Where-Object { $_.PnPDeviceID -like 'USB\*' }).Count -and !@($cards | Where-Object { $_.HardwareInterface -and !$_.PnPDeviceID }).Count) {
+                $body.Add('USB hub event query skipped. No USB network adapter identified in inventory.')
+                continue
+            }
             try {
                 $meta=Get-WinEvent -ListLog $log -ErrorAction Stop
                 if (!$meta.IsEnabled) { $body.Add("$log disabled; skipped."); Add-Alert Coverage "$log disabled; historical evidence unavailable."; continue }
@@ -1853,9 +1926,9 @@ function Invoke-FaultIsolation {
 
 # No public switches. The parent passes a process-local stage marker, and the worker
 # emits only a compact JSON payload over an anonymous pipe. No intermediate files.
-$stage=[Environment]::GetEnvironmentVariable('GND_INTERNAL_STAGE_V111','Process')
+$stage=[Environment]::GetEnvironmentVariable('GND_INTERNAL_STAGE_V112','Process')
 if ($stage) {
-    [Environment]::SetEnvironmentVariable('GND_INTERNAL_STAGE_V111',$null,'Process')
+    [Environment]::SetEnvironmentVariable('GND_INTERNAL_STAGE_V112',$null,'Process')
     $clock=[Diagnostics.Stopwatch]::StartNew()
     $phase=[Diagnostics.Stopwatch]::StartNew()
     $times=New-Object 'System.Collections.Generic.List[string]'
@@ -1898,11 +1971,11 @@ function Test-DiagnosticAdmin {
 }
 $admin=Test-DiagnosticAdmin
 $launchDesktop=[Environment]::GetFolderPath('Desktop')
-$relaunchMarker=[Environment]::GetEnvironmentVariable('GND_ELEVATION_ATTEMPT_V111','Process')
-$requestedDesktop=[Environment]::GetEnvironmentVariable('GND_ORIGINAL_DESKTOP_V111','Process')
+$relaunchMarker=[Environment]::GetEnvironmentVariable('GND_ELEVATION_ATTEMPT_V112','Process')
+$requestedDesktop=[Environment]::GetEnvironmentVariable('GND_ORIGINAL_DESKTOP_V112','Process')
 # Remove parent-only launch metadata so worker processes never inherit it.
-[Environment]::SetEnvironmentVariable('GND_ELEVATION_ATTEMPT_V111',$null,'Process')
-[Environment]::SetEnvironmentVariable('GND_ORIGINAL_DESKTOP_V111',$null,'Process')
+[Environment]::SetEnvironmentVariable('GND_ELEVATION_ATTEMPT_V112',$null,'Process')
+[Environment]::SetEnvironmentVariable('GND_ORIGINAL_DESKTOP_V112',$null,'Process')
 if ($relaunchMarker -eq '1' -and $requestedDesktop) { $launchDesktop=$requestedDesktop }
 if (!$admin -and $relaunchMarker -ne '1' -and $PSCommandPath) {
     Write-Host 'Requesting administrator access. Approve the Windows UAC prompt to run the full diagnostic.'
@@ -1911,7 +1984,7 @@ if (!$admin -and $relaunchMarker -ne '1' -and $PSCommandPath) {
         # Encode quoted literals to preserve paths containing spaces, apostrophes or Unicode.
         $scriptLiteral="'"+$PSCommandPath.Replace("'","''")+"'"
         $desktopLiteral="'"+([string]$launchDesktop).Replace("'","''")+"'"
-        $bootstrap='$env:GND_ELEVATION_ATTEMPT_V111 = ''1''; $env:GND_ORIGINAL_DESKTOP_V111 = '+$desktopLiteral+'; & '+$scriptLiteral
+        $bootstrap='$env:GND_ELEVATION_ATTEMPT_V112 = ''1''; $env:GND_ORIGINAL_DESKTOP_V112 = '+$desktopLiteral+'; & '+$scriptLiteral
         $encoded=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($bootstrap))
         # Only the relaunched process uses this execution policy, never a machine/user policy.
         $null=Start-Process -FilePath (Join-Path $PSHOME $hostExe) -Verb RunAs -ArgumentList @('-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand',$encoded) -ErrorAction Stop
@@ -1931,7 +2004,7 @@ function Start-BoundedStage([string]$Name,[int]$Seconds,[string]$SourcePath=$PSC
     $proc.StartInfo.CreateNoWindow=$true
     $proc.StartInfo.RedirectStandardOutput=$true
     $proc.StartInfo.RedirectStandardError=$true
-    $proc.StartInfo.EnvironmentVariables['GND_INTERNAL_STAGE_V111']=$Name
+    $proc.StartInfo.EnvironmentVariables['GND_INTERNAL_STAGE_V112']=$Name
     $started=$false
     $timedOut=$false
     try {
@@ -1981,7 +2054,7 @@ $notes=New-Object 'System.Collections.Generic.List[string]'
 $coverage=New-Object 'System.Collections.Generic.List[string]'
 if (!$admin) { $notes.Add('[Coverage] Not running elevated. Some adapter, firewall and event checks may be unavailable. Administrator access is recommended but not required.') }
 $stages=[ordered]@{Sampling=100;Configuration=55;Connectivity=65;MTU=35;Events=55;Routes=30;DriverDiagnostics=45;ExtendedDiagnostics=75;FaultIsolation=45}
-Write-Host 'Windows Network Diagnostic v11.1. One run, one Desktop report.'
+Write-Host 'Windows Network Diagnostic v11.2. One run, one Desktop report.'
 Write-Host "Administrator access: $admin"
 Write-Host 'Most runs take a few minutes. Each stage has a time limit.'
 Write-Host "Report destination: $file" 
@@ -2039,13 +2112,30 @@ foreach ($name in $stages.Keys) {
 }
 } finally { if ($sampleRunner) { $sampleRunner.Dispose() } }
 try {
-    $prior=Get-ChildItem -LiteralPath $dir -Filter '*Network_Diagnostic_*.txt' -File -ErrorAction Stop |
-        Where-Object { $_.Length -lt 2000000 -and ($_.Name -like 'Gaming_Network_Diagnostic_*.txt' -or $_.Name -like 'Windows_Network_Diagnostic_*.txt') } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-    if ($prior) {
-        $old=Parse-PriorReport $prior.FullName
+    $old=$null
+    $candidates=@(Get-ChildItem -LiteralPath $dir -Filter 'Windows_Network_Diagnostic_*.txt' -File -ErrorAction Stop |
+        Where-Object { $_.Name -match '^Windows_Network_Diagnostic_\d{8}_\d{6}_\d{3}\.txt$' -and $_.Name -lt [IO.Path]::GetFileName($file) } |
+        Sort-Object Name -Descending | Select-Object -First 5)
+    foreach ($candidate in $candidates) {
+        if ($candidate.Length -gt 2000000 -or ($candidate.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+        try {
+            $parsed=Parse-PriorReport $candidate.FullName
+            if ($parsed.Version -eq 'unknown' -or !$parsed.Rounds -or !$parsed.PingMetrics.Count) { continue }
+            $dateCheck=[datetime]::ParseExact($parsed.Date,'s',[cultureinfo]::InvariantCulture)
+            if ($dateCheck -ge $now -or !$candidate.Name.StartsWith('Windows_Network_Diagnostic_'+$dateCheck.ToString('yyyyMMdd_HHmmss_',[cultureinfo]::InvariantCulture))) { continue }
+            $old=$parsed
+            break
+        } catch { continue }
+    }
+    if (!$candidates.Count) {
+        $body.Add('Previous comparison skipped. Keep a timestamped Windows Network Diagnostic TXT report on the Desktop for the next run.')
+    } elseif (!$old) {
+        $body.Add('Previous comparison skipped. No readable, compatible ping summary in the five most recent candidates checked (up to 2 MB each, excluding reparse points).')
+    } else {
         $current=Parse-ComparisonLines -Lines ($body.ToArray())
         $body.Add('PREVIOUS REPORT COMPARISON - previous and current observations, not proof of a fix.')
         $body.Add("Previous report date: $($old.Date); engine $($old.Version); current date: $($now.ToString('s')).")
+        if (!$current.Rounds) { $current.Rounds='unavailable' }
         $body.Add("Sampling rounds: previous $($old.Rounds); current $($current.Rounds). Compare only equivalent targets, location, connection, load and test settings; old engines may have different sampling schedules.")
         foreach ($name in @('Router','1.1.1.1','8.8.8.8','IPv6')) {
             $a=$old.PingMetrics[$name];$b=$current.PingMetrics[$name]
@@ -2085,7 +2175,7 @@ try {
         $body.Add('Configuration comparisons require matching reported adapter models where applicable; missing fields are not treated as changes. Counter deltas and DNS timing are workload/cache dependent. Do not subtract overlapping historical event counts; use actual dated records and retention limits.')
     }
 } catch { $body.Add('Previous report comparison unavailable.') }
-$header=@('WINDOWS NETWORK DIAGNOSTIC REPORT (v11.1)',"Started $($now.ToString('s'))","PowerShell $($PSVersionTable.PSVersion); elevated $admin",'Redacted: True','Private address values, user/adapter aliases, wireless network names and raw event messages omitted. Hardware model/subsystem codes, selected physical adapter and platform model descriptions, driver package metadata and public test targets retained. No raw driver installation log lines or device instance IDs printed. Advanced driver values restricted to short numeric settings and standard enumerations; review before sharing.','', 'FINDINGS')
+$header=@('WINDOWS NETWORK DIAGNOSTIC REPORT (v11.2)',"Started $($now.ToString('s'))","PowerShell $($PSVersionTable.PSVersion); elevated $admin",'Redacted: True','Private address values, user/adapter aliases, wireless network names and raw event messages omitted. Hardware model/subsystem codes, selected physical adapter and platform model descriptions, driver package metadata and public test targets retained. No raw driver installation log lines or device instance IDs printed. Advanced driver values restricted to short numeric settings and standard enumerations; review before sharing.','', 'FINDINGS')
 if (!$notes.Count) { $notes.Add('No automatic alerts triggered; inspect the coverage and measurements below.') }
 # High-priority findings first; preserve uncategorised v9.4 warnings as observations.
 $header+=@($notes | Select-Object -Unique | Sort-Object { if ($_ -like '[[]High]*') { 0 } elseif ($_ -like '[[]Warning]*') { 1 } elseif ($_ -like '[[]Coverage]*') { 3 } else { 2 } })
